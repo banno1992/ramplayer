@@ -1,0 +1,15 @@
+[project]
+name = "ramplayer"
+version = "0.1.0"
+description = "RAM-cached image sequence flipbook with A/B wipe"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pyside6-essentials>=6.7",
+    "openimageio>=3.0",
+    "numpy>=1.26",
+    "pyopengl>=3.1.7",
+    "imageio-ffmpeg>=0.8.2",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,141 @@
+{
+  "fps": 25.0,
+  "ram_limit_gb": 64,
+  "threads": 32,
+  "local_copy": true,
+  "cache_dir": "C:/ramplayer_cache",
+  "disk_cache_limit_gb": 10,
+  "min_free_disk_gb": 5,
+  "background_mode": true,
+  "keys": {
+    "play_pause": [
+      "Space"
+    ],
+    "next_frame": [
+      "Right"
+    ],
+    "prev_frame": [
+      "Left"
+    ],
+    "first_frame": [
+      "Home"
+    ],
+    "last_frame": [
+      "End"
+    ],
+    "speed_up": [
+      "]"
+    ],
+    "speed_down": [
+      "["
+    ],
+    "speed_reset": [
+      "\\"
+    ],
+    "zoom_in": [
+      "=",
+      "+"
+    ],
+    "zoom_out": [
+      "-"
+    ],
+    "fit_width": [
+      "F"
+    ],
+    "fit_height": [
+      "H"
+    ],
+    "zoom_100": [
+      "1"
+    ],
+    "loop": [
+      "L"
+    ],
+    "set_in": [
+      "I"
+    ],
+    "set_out": [
+      "O"
+    ],
+    "clear_in_out": [
+      "Shift+I"
+    ],
+    "wipe": [
+      "W"
+    ],
+    "flip_ab": [
+      "Tab"
+    ],
+    "difference": [
+      "D"
+    ],
+    "swap_ab": [
+      "S"
+    ],
+    "version_prev_b": [
+      "Ctrl+Down"
+    ],
+    "version_next_b": [
+      "Ctrl+Up"
+    ],
+    "version_prev_a": [
+      "Ctrl+Shift+Down"
+    ],
+    "version_next_a": [
+      "Ctrl+Shift+Up"
+    ],
+    "channel_r": [
+      "R"
+    ],
+    "channel_g": [
+      "G"
+    ],
+    "channel_b": [
+      "B"
+    ],
+    "channel_a": [
+      "A"
+    ],
+    "exposure_up": [
+      "Up"
+    ],
+    "exposure_down": [
+      "Down"
+    ],
+    "gamma_up": [
+      "Shift+Up"
+    ],
+    "gamma_down": [
+      "Shift+Down"
+    ],
+    "reset_grade": [
+      "E"
+    ],
+    "toggle_srgb": [
+      "V"
+    ],
+    "open_a": [
+      "Ctrl+O"
+    ],
+    "open_b": [
+      "Ctrl+Shift+O"
+    ],
+    "export_mp4": [
+      "Ctrl+E"
+    ],
+    "fullscreen": [
+      "F11",
+      "`"
+    ],
+    "help": [
+      "F1"
+    ],
+    "quit": [
+      "Ctrl+Q",
+      "Ctrl+W"
+    ],
+    "goto_frame": [
+      "Ctrl+G"
+    ]
+  }
+}
