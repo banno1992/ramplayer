@@ -97,4 +97,5 @@ After you close the last window, RamPlayer keeps running with a tray icon. It us
 - **Nothing happens on Open with:** run `install.bat` again. If it still fails, run `.venv\Scripts\python.exe ramplayer.py <file>` in the folder to see the error.
 - **Alt+Shift+E does nothing in Nuke:** restart Nuke after installing. Check the Script Editor for "RamPlayer menu not added".
 - **Slow first start right after installing:** Windows Defender scans new programs the first few times they run. It settles down.
+- **To MP4 seems slow to start:** each export adds a line to `%LOCALAPPDATA%\RamPlayer\export_log.txt`, timing the save dialog, the encoder start and the first frame. Send that line with your report.
 - **The local cache isn't used:** the drive needs more free space than `min_free_disk_gb`.

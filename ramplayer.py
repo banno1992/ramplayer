@@ -1158,6 +1158,37 @@ class Timeline(QtWidgets.QWidget):
 # Main window
 # --------------------------------------------------------------------------
 
+def _watch_dialog(title, seen, timeout=60.0):
+    """Note when a native dialog with this title shows up (for the export log)."""
+    find = ctypes.windll.user32.FindWindowW
+    find.restype = ctypes.c_void_p
+    t = time.perf_counter()
+    while "closed" not in seen and time.perf_counter() - t < timeout:
+        if find("#32770", title):
+            seen["shown"] = time.perf_counter()
+            return
+        time.sleep(0.01)
+
+
+def _log_export(job, err):
+    """One line per export: how long each step took. If an export ever seems to hang,
+    this shows which step it was."""
+    t = job.times
+    def gap(a, b):
+        return f"{t[b] - t[a]:.2f}s" if t.get(a) and t.get(b) else "-"
+    t["end"] = time.perf_counter()
+    line = (f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {os.path.basename(job.out)}  {job.n} frames  "
+            f"button->dialog shown {gap('button', 'dialog_shown')}  dialog open {gap('dialog_shown', 'saved')}  "
+            f"save->encoder started {gap('saved', 'encoder')}  ->first frame {gap('saved', 'first_frame')}  "
+            f"total after save {gap('saved', 'end')}  {'cancelled' if job.cancelled else (err or 'ok')}\n")
+    try:
+        os.makedirs(os.path.dirname(EXPORT_LOG), exist_ok=True)
+        with open(EXPORT_LOG, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
 class Player(QtWidgets.QMainWindow):
     def __init__(self, cfg, force_copy=False):
         super().__init__()
@@ -1976,15 +2007,24 @@ class Player(QtWidgets.QMainWindow):
             mode = 0  # difference view exports A
         main = b if mode == 1 else a
         seq = main.seq
-        stem = re.sub(r"[._-]*#+[._-]*", "", seq.label) if not seq.movie else os.path.splitext(seq.label)[0]
-        stem = os.path.splitext(stem)[0].rstrip("._-") or "export"
+        stem = export_stem(seq.label)
         if mode == 2:
             stem += "_AB"
         default = os.path.join(seq.directory, stem + ".mp4")
         if os.path.normcase(default) == os.path.normcase(seq.frames[0].path):
             default = os.path.join(seq.directory, stem + "_review.mp4")
+        was_playing = self.playing
+        self.playing = False  # the dialog and the export get the CPU, not playback
+        self._sync_toolbar()
+        t_button = time.perf_counter()
+        seen = {}
+        threading.Thread(target=_watch_dialog, args=("Export MP4", seen), daemon=True).start()
         out, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export MP4", default, "MP4 (*.mp4)")
+        seen["closed"] = time.perf_counter()
         if not out:
+            self.playing = was_playing
+            self._reanchor()
+            self._sync_toolbar()
             return
         if not out.lower().endswith(".mp4"):
             out += ".mp4"
@@ -1997,7 +2037,8 @@ class Player(QtWidgets.QMainWindow):
         idx_b = [self.map_idx(b, i) for i in frames] if mode == 2 else None
         job = ExportJob(out, self.fps, n, main, idx_main, b if mode == 2 else None, idx_b,
                         self.wipe, self.view_srgb)
-        dlg = QtWidgets.QProgressDialog(f"Writing {os.path.basename(out)}", "Cancel", 0, n, self)
+        job.times.update(button=t_button, dialog_shown=seen.get("shown"), saved=seen["closed"])
+        dlg = QtWidgets.QProgressDialog("Starting the encoder...", "Cancel", 0, n, self)
         dlg.setWindowTitle("RamPlayer - To MP4")
         dlg.setWindowModality(QtCore.Qt.WindowModal)
         dlg.setMinimumDuration(0)
@@ -2005,14 +2046,17 @@ class Player(QtWidgets.QMainWindow):
         dlg.setAutoReset(False)
         dlg.canceled.connect(job.cancel)
         job.progress.connect(dlg.setValue)
+        job.stage.connect(dlg.setLabelText)
         job.finished.connect(lambda err: self._export_done(job, dlg, err))
         self.exporting = job
         dlg.show()
         job.start()
 
     def _export_done(self, job, dlg, err):
+        dlg.canceled.disconnect(job.cancel)  # closing a progress dialog emits canceled
         dlg.close()
         self.exporting = None
+        _log_export(job, err)
         if job.cancelled:
             return
         if err:
@@ -2119,9 +2163,30 @@ def fit_frame(a, w, h):
     return out
 
 
+FRAME_TOKEN = re.compile(r"(?:#+|@+|%0?\d*d|\$F\d*)")
+
+
+def export_stem(label: str) -> str:
+    """The sequence's name without frame number and extension:
+    U718_Navigator_PSPosition.####.png -> U718_Navigator_PSPosition,
+    shot_####_beauty.exr -> shot_beauty, review.mov -> review."""
+    stem = os.path.splitext(label)[0]
+    m = FRAME_TOKEN.search(stem)
+    if m:
+        before, after = stem[:m.start()], stem[m.end():]
+        sep = before[-1:] if before[-1:] in "._-" else ""
+        before, after = before.rstrip("._-"), after.lstrip("._-")
+        stem = before + (sep if before and after else "") + after
+    return stem.strip("._- ") or "export"
+
+
+EXPORT_LOG = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "RamPlayer", "export_log.txt")
+
+
 class ExportJob(QtCore.QObject):
     """Encodes frames to H.264 MP4 with the bundled ffmpeg, on a background thread."""
     progress = QtCore.Signal(int)
+    stage = QtCore.Signal(str)
     finished = QtCore.Signal(str)
 
     def __init__(self, out, fps, n, main, idx_main, other, idx_other, wipe, view_srgb):
@@ -2132,6 +2197,7 @@ class ExportJob(QtCore.QObject):
         self.wipe, self.view_srgb = wipe, view_srgb
         self.cancelled = False
         self.size = None
+        self.times = {}  # step -> time.perf_counter(), for the export log
 
     def cancel(self):
         self.cancelled = True
@@ -2152,6 +2218,7 @@ class ExportJob(QtCore.QObject):
 
     def _run(self):
         err, writer = "", None
+        self.times["thread"] = time.perf_counter()
         try:
             first = next((self.main.get_image(k) for k in self.idx_main if k is not None), None)
             if first is None:
@@ -2167,6 +2234,7 @@ class ExportJob(QtCore.QObject):
                                "-colorspace", "bt709", "-color_primaries", "bt709",
                                "-color_trc", "bt709", "-movflags", "+faststart"])
             writer.send(None)
+            self.times["encoder"] = time.perf_counter()
             done = 0
             with ThreadPoolExecutor(8) as pool:
                 for start in range(0, self.n, 16):
@@ -2176,7 +2244,10 @@ class ExportJob(QtCore.QObject):
                         frame = np.zeros((h, w, 3), np.uint8) if a is None else fit_frame(a, w, h)
                         writer.send(np.ascontiguousarray(frame))
                         done += 1
-                    self.progress.emit(done)
+                        if done == 1:
+                            self.times["first_frame"] = time.perf_counter()
+                            self.stage.emit(f"Writing {os.path.basename(self.out)}")
+                        self.progress.emit(done)  # every frame, so it never looks stuck
         except Exception as exc:
             err = str(exc) or exc.__class__.__name__
         finally:
