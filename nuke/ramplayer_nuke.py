@@ -40,5 +40,18 @@ def launch(paths=None):
            if not k.upper().startswith(("PYTHON", "QT_", "PYSIDE"))}
     cmd = [LAUNCHER] if os.path.exists(LAUNCHER) else [PYTHONW, SCRIPT]
     DETACHED_PROCESS, NEW_GROUP = 0x00000008, 0x00000200
-    subprocess.Popen(cmd + paths, env=env, cwd=RAMPLAYER_DIR,
-                     creationflags=DETACHED_PROCESS | NEW_GROUP, close_fds=True)
+    print("RamPlayer: opening " + " | ".join(paths))  # shows in the Script Editor
+    try:
+        subprocess.Popen(cmd + paths, env=env, cwd=RAMPLAYER_DIR,
+                         creationflags=DETACHED_PROCESS | NEW_GROUP, close_fds=True)
+    except Exception as exc:
+        nuke.message("RamPlayer could not start:\n%s\n\n%s" % (cmd[0], exc))
+        return
+    log = os.path.join(os.environ.get("LOCALAPPDATA", RAMPLAYER_DIR), "RamPlayer", "launch_log.txt")
+    try:
+        import time
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a") as fh:
+            fh.write("%s  nuke: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(paths)))
+    except OSError:
+        pass

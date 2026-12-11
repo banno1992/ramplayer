@@ -45,6 +45,8 @@ To **uninstall**, double-click `uninstall.bat`. Then delete the folder, and `C:\
 
 **Timeline:** click or drag on the bar to scrub. Click the orange frame number under it (or press Ctrl+G) to type a frame. Set in/out with I and O, then drag either mark to move it; each shows its frame number.
 
+**Missing frames:** if a sequence has gaps, a bar under the picture lists them and lets you choose how they show: **Nearest frame**, **Black**, **Checkerboard** (as in Nuke's Read node), or **Skip** to play only the frames that exist. Switching is instant. **Make default** keeps your choice (`missing_frames` in `config.json`). Gaps are marked on the timeline, and a label in the viewer says when the frame on screen is missing.
+
 Every launch opens its own window. To compare two versions, open one and then:
 - press **Ctrl+Shift+O** to pick B, or
 - drop B on the right half of the window, or
@@ -99,5 +101,6 @@ After you close the last window, RamPlayer keeps running with a tray icon. It us
 - **Nothing happens on Open with:** run `install.bat` again. If it still fails, run `.venv\Scripts\python.exe ramplayer.py <file>` in the folder to see the error.
 - **Alt+Shift+E does nothing in Nuke:** restart Nuke after installing. Check the Script Editor for "RamPlayer menu not added".
 - **Slow first start right after installing:** Windows Defender scans new programs the first few times they run. It settles down.
+- **A launch (from Nuke, Explorer...) does nothing:** look in `%LOCALAPPDATA%\RamPlayer\`. `launch_log.txt` shows each launch RamPlayer received, and `error_log.txt` any error (errors also pop up a message). In Nuke the Script Editor prints `RamPlayer: opening ...` for each launch.
 - **To MP4 seems slow to start:** each export adds a line to `%LOCALAPPDATA%\RamPlayer\export_log.txt`, timing the save dialog, the encoder start and the first frame. Send that line with your report.
 - **The local cache isn't used:** the drive needs more free space than `min_free_disk_gb`.

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import bisect
 import hashlib
 import html
 import json
@@ -25,8 +26,9 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import OpenImageIO as oiio
@@ -61,6 +63,10 @@ DEFAULT_CONFIG = {
     # Movies start playing as soon as they open (like Windows' player) while they
     # keep caching ahead; playback waits for any frame not decoded yet.
     "autoplay_movies": True,
+    # Frames missing from a sequence: "nearest" (hold the nearest frame), "black",
+    # "checkerboard", or "skip" (play only the frames that exist). The player says
+    # when frames are missing and lets you switch.
+    "missing_frames": "nearest",
     "keys": {
         "play_pause": ["Space"],
         "next_frame": ["Right"],
@@ -143,14 +149,42 @@ class FrameFile:
     path: str
     size: int
     mtime: float
+    missing: bool = False  # a gap in the sequence, filled according to the missing-frames mode
 
 
 @dataclass
 class Sequence:
     directory: str
     label: str
-    frames: list
+    frames: list            # the frames that exist on disk
     movie: dict | None = None  # fps, size, codec for MP4/MOV files
+    missing: list = field(default_factory=list)  # frame numbers absent between the first and last
+
+
+MISSING_MODES = {"nearest": "Nearest frame", "black": "Black", "checkerboard": "Checkerboard",
+                 "skip": "Skip"}
+
+
+def frames_for(seq: Sequence, mode: str) -> list:
+    """The frames the player steps through: every number from first to last, gaps
+    included as placeholders, or (mode "skip") only the frames that exist."""
+    if mode == "skip" or not seq.missing:
+        return list(seq.frames)
+    have = {f.num: f for f in seq.frames}
+    return [have.get(k) or FrameFile(k, "", 0, 0.0, True)
+            for k in range(seq.frames[0].num, seq.frames[-1].num + 1)]
+
+
+def frame_ranges(nums, limit=8):
+    """[1005, 1006, 1007, 1020] -> "1005-1007, 1020" (the first few runs, then "...")."""
+    runs = []
+    for k in sorted(nums):
+        if runs and k == runs[-1][1] + 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    text = ", ".join(f"{a}-{b}" if b > a else f"{a}" for a, b in runs[:limit])
+    return text + (f", ... ({len(runs) - limit} more gaps)" if len(runs) > limit else "")
 
 
 def _scandir(directory):
@@ -291,7 +325,8 @@ def find_sequence(path: str) -> Sequence:
         raise ValueError(f"No frames found for\n{path}")
     frames = [by_num[k] for k in sorted(by_num)]
     label = f"{prefix}{'#' * pad}{ext}" if len(frames) > 1 else os.path.basename(frames[0].path)
-    return Sequence(directory, label, frames)
+    missing = [k for k in range(frames[0].num, frames[-1].num + 1) if k not in by_num]
+    return Sequence(directory, label, frames, missing=missing)
 
 
 VERSION_RE = re.compile(r"(?<![A-Za-z0-9])[vV](\d+)(?!\d)")
@@ -537,12 +572,26 @@ def _decode(path: str) -> Image:
 class Loader(QtCore.QObject):
     changed = QtCore.Signal()
 
-    def __init__(self, seq: Sequence, cfg, force_copy=False, start=0):
+    def __init__(self, seq: Sequence, cfg, force_copy=False, start=0, mode="nearest", frames=None,
+                 reuse=None):
         super().__init__()
         self.seq = seq
-        self.frames = seq.frames
-        self.n = len(seq.frames)
+        self.mode = mode
+        self.frames = frames if frames is not None else frames_for(seq, mode)
+        self.n = len(self.frames)
         self.num_to_idx = {f.num: i for i, f in enumerate(self.frames)}
+        # Gaps: never loaded; shown as the nearest real frame, black or a checkerboard.
+        self.holes = {i for i, f in enumerate(self.frames) if f.missing}
+        self.nearest = {}
+        if self.holes:
+            real = [i for i in range(self.n) if i not in self.holes]
+            for i in self.holes:
+                k = bisect.bisect_left(real, i)
+                before = real[k - 1] if k > 0 else None
+                after = real[k] if k < len(real) else None
+                self.nearest[i] = before if after is None or (before is not None and i - before <= after - i) \
+                    else after
+        self.fill = None  # the black / checkerboard frame, made once the frame size is known
         self.cache = {}
         self.inflight = set()
         self.failed = {}
@@ -560,6 +609,18 @@ class Loader(QtCore.QObject):
         self.t0 = time.perf_counter()
         self.t_done = None
         self.info = ""
+        if reuse is not None:
+            # Same sequence, different missing-frames mode: keep what is already in RAM.
+            with reuse.cond:
+                old = dict(reuse.cache)
+            for i, f in enumerate(self.frames):
+                img = old.get(reuse.num_to_idx.get(f.num)) if not f.missing else None
+                if img is not None and self.bytes + img.nbytes <= self.limit:
+                    self.cache[i] = img
+                    self.bytes += img.nbytes
+                    self.est = max(self.est, img.nbytes)
+                    self.info = img.info
+            self.first_pending = not self.cache
 
         self.local_dir = None
         if seq.movie:
@@ -574,7 +635,7 @@ class Loader(QtCore.QObject):
             except OSError:
                 self.local_dir = None
 
-        count = max(1, min(int(cfg["threads"]), self.n))
+        count = max(1, min(int(cfg["threads"]), self.n - len(self.holes)))
         self.threads = [threading.Thread(target=self._worker, daemon=True) for _ in range(count)]
         for t in self.threads:
             t.start()
@@ -608,10 +669,36 @@ class Loader(QtCore.QObject):
             self.cond.notify_all()
 
     def complete(self):
-        return len(self.cache) + len(self.failed) >= self.n
+        return len(self.cache) + len(self.failed) + len(self.holes) >= self.n
 
     def ready(self, idx):
+        if idx in self.holes:
+            if self.mode == "nearest":
+                return self.ready(self.nearest[idx])
+            return bool(self.cache) or self.complete()  # the fill needs a frame size
         return idx in self.cache or idx in self.failed
+
+    def image(self, idx):
+        """What to show for this frame: from RAM, or the fill for a missing frame."""
+        if idx in self.holes:
+            if self.mode == "nearest":
+                return self.cache.get(self.nearest[idx])
+            return self._fill()
+        return self.cache.get(idx)
+
+    def _fill(self):
+        if self.fill is None:
+            ref = next(iter(self.cache.values()), None)
+            if ref is None:
+                return None
+            if self.mode == "checkerboard":
+                y, x = np.ogrid[:ref.h, :ref.w]
+                cells = ((y // 64 + x // 64) % 2).astype(np.uint8)
+                arr = np.repeat((cells * 60 + 70)[:, :, None], 3, axis=2)
+            else:
+                arr = np.zeros((ref.h, ref.w, 3), np.uint8)
+            self.fill = Image(np.ascontiguousarray(arr), False, ref.info)
+        return self.fill
 
     # -- worker side
     def _farthest(self, ph):
@@ -633,7 +720,7 @@ class Loader(QtCore.QObject):
         n, ph = self.n, self.playhead
         for d in range(n):
             i = (ph + d) % n
-            if i in self.cache or i in self.inflight or i in self.failed:
+            if i in self.cache or i in self.inflight or i in self.failed or i in self.holes:
                 continue
             while self.bytes + self.est > self.limit:
                 victim = self._farthest(ph)
@@ -716,6 +803,8 @@ class Loader(QtCore.QObject):
 
     def get_image(self, idx):
         """Frame from RAM, or decoded on the spot if it was never loaded or was evicted."""
+        if idx in self.holes:
+            return self.get_image(self.nearest[idx]) if self.mode == "nearest" else self._fill()
         img = self.cache.get(idx)
         if img is not None or self.seq.movie or idx is None:
             return img
@@ -729,9 +818,11 @@ class Loader(QtCore.QObject):
         done = len(self.cache)
         secs = (self.t_done or time.perf_counter()) - self.t0
         where = "movie" if self.seq.movie else ("local cache" if self.local_dir else "direct")
-        text = f"{done}/{self.n} in RAM ({secs:.1f}s, {where})"
+        text = f"{done}/{self.n - len(self.holes)} in RAM ({secs:.1f}s, {where})"
         if self.failed:
             text += f", {len(self.failed)} failed"
+        if self.seq.missing:
+            text += f", {len(self.seq.missing)} missing"
         return text
 
 
@@ -875,6 +966,23 @@ class Viewer(QOpenGLWindow):
         p.drawText(r, QtCore.Qt.AlignCenter, self.toast_text)
         p.end()
 
+    def _draw_note(self, text):
+        """A missing-frame label in the bottom-left corner."""
+        p = QtGui.QPainter(self)
+        f = p.font()
+        f.setPointSize(10)
+        f.setBold(True)
+        p.setFont(f)
+        r = p.fontMetrics().boundingRect(text).adjusted(-10, -5, 10, 5)
+        r.moveBottomLeft(QtCore.QPoint(12, self.height() - 12))
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(150, 40, 30, 210))
+        p.drawRoundedRect(r, 4, 4)
+        p.setPen(QtGui.QColor(255, 235, 225))
+        p.drawText(r, QtCore.Qt.AlignCenter, text)
+        p.end()
+
     # -- geometry (framebuffer pixels, y down)
     def dpr(self):
         return self.devicePixelRatio()
@@ -936,6 +1044,9 @@ class Viewer(QOpenGLWindow):
         GL.glClearColor(0.16, 0.16, 0.16, 1.0)
         GL.glClear(GL.GL_COLOR_BUFFER_BIT)
         a = self._draw_image()
+        note = self.p.missing_note()
+        if note:
+            self._draw_note(note)
         if self.toast_text:
             self._draw_toast()
         if a is not None and self.p.timing_file:
@@ -1192,6 +1303,12 @@ class Timeline(QtWidgets.QWidget):
         bar(list(master.inflight), top + 2, 9, QtGui.QColor(170, 150, 40))
         bar(list(master.cache), top + 2, 9, QtGui.QColor(60, 150, 70))
         bar(list(master.failed), top + 2, 9, QtGui.QColor(190, 50, 50))
+        bar(list(master.holes), top + 2, 9, QtGui.QColor(120, 45, 40))  # missing frames
+        if master.seq.missing and not master.holes:  # "skip": tick where frames were left out
+            fr = master.frames
+            for i in range(1, n):
+                if fr[i].num - fr[i - 1].num > 1:
+                    p.fillRect(QtCore.QRectF(i * fw - 1, top, 2, bh), QtGui.QColor(230, 90, 70))
         other = self.p.loaders[1] if master is self.p.loaders[0] else None
         if other is not None:
             cached = set(other.cache)
@@ -1456,6 +1573,9 @@ class Player(QtWidgets.QMainWindow):
         self.loop = True
         self.in_idx = None
         self.out_idx = None
+        mode = cfg.get("missing_frames", "nearest")
+        self.missing_mode = mode if mode in MISSING_MODES else "nearest"
+        self.missing_dismissed = set()  # sequences whose missing-frames notice was closed
         self.mouse = None
         self.shown = collections.deque()
         cfg["keys"] = {k: v for k, v in cfg["keys"].items() if hasattr(self, "act_" + k)}
@@ -1488,6 +1608,12 @@ class Player(QtWidgets.QMainWindow):
         bar = QtWidgets.QHBoxLayout()
         bar.setContentsMargins(6, 0, 6, 4)
         bar.setSpacing(2)
+        self.missing_btn = QtWidgets.QPushButton()
+        self.missing_btn.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.missing_btn.setStyleSheet("QPushButton { color:#ff8a6b; }")
+        self.missing_btn.setToolTip("Frames are missing from this sequence: click to choose how they show")
+        self.missing_btn.clicked.connect(lambda: self._update_missing_ui(force_show=True))
+        self.missing_btn.hide()
         self.mp4_btn = QtWidgets.QPushButton(" To MP4")
         self.mp4_btn.setIcon(self.style().standardIcon(QtWidgets.QStyle.SP_DialogSaveButton))
         self.mp4_btn.setToolTip("Export what's on screen (A, B or the A|B wipe) as an H.264 MP4  (Ctrl+E)")
@@ -1503,6 +1629,7 @@ class Player(QtWidgets.QMainWindow):
         bar.addWidget(self.info, 1)
         bar.addLayout(right)
         bar.addSpacing(8)
+        bar.addWidget(self.missing_btn)
         bar.addWidget(self.mp4_btn)
         bar.addSpacing(8)
         bar.addWidget(self.fps_down)
@@ -1531,6 +1658,8 @@ class Player(QtWidgets.QMainWindow):
         self.viewer_box = self.viewer.make_container()
         lay.addWidget(self.viewer_box, 1)
         lay.addWidget(self.toolbar)
+        self.missing_bar = self._build_missing_bar()
+        lay.addWidget(self.missing_bar)
         lay.addLayout(timeline_row)
         lay.addLayout(bar)
         self.setCentralWidget(central)
@@ -1895,10 +2024,12 @@ class Player(QtWidgets.QMainWindow):
             self.retired.append(old)
         # Load the frame that will be on screen first: the one you clicked, or the
         # frame the other side is showing when stepping versions / adding a B.
-        start = start_index(seq, path)
-        if nums and (keep_view or slot == 1):
-            start = next((i for i, f in enumerate(seq.frames) if f.num == nums[0]), start)
-        loader = Loader(seq, self.cfg, self.force_copy, start=start)
+        start_num = seq.frames[start_index(seq, path)].num
+        if nums and (keep_view or slot == 1) and seq.frames[0].num <= nums[0] <= seq.frames[-1].num:
+            start_num = nums[0]
+        frames = frames_for(seq, self.missing_mode) if not seq.movie else seq.frames
+        start = next((i for i, f in enumerate(frames) if f.num >= start_num), 0)
+        loader = Loader(seq, self.cfg, self.force_copy, start=start, mode=self.missing_mode, frames=frames)
         loader.changed.connect(self._on_loaded)
         self.loaders[slot] = loader
         active = [l for l in self.loaders if l]
@@ -1923,6 +2054,7 @@ class Player(QtWidgets.QMainWindow):
         self._reanchor()
         self._frame_changed()
         self._update_title()
+        self._update_missing_ui()
         if seq.movie and loader is self.master() and not keep_view and self.cfg.get("autoplay_movies", True):
             self.playing = True  # play straight away, caching as it goes
             self._sync_toolbar()
@@ -1958,12 +2090,164 @@ class Player(QtWidgets.QMainWindow):
         idx = self.idx_for(slot)
         if idx is None:
             return None, None
-        img = L.cache.get(idx)
-        if img is not None and L is self.master():
+        img = L.image(idx)
+        if img is not None and L is self.master() and idx not in L.holes:
             self.ref_wh = (img.w, img.h)
         if img is not None and L.first_pending:
             QtCore.QTimer.singleShot(0, L.go)  # after this paint has gone out
         return img, (id(L), idx)
+
+    # -- missing frames
+    def _build_missing_bar(self):
+        bar = QtWidgets.QFrame()
+        bar.setObjectName("missingBar")
+        bar.setStyleSheet("#missingBar { background:#3a2a1c; border-top:1px solid #6b4a2a; }"
+                          "QLabel { color:#ffcf9a; }")
+        row = QtWidgets.QHBoxLayout(bar)
+        row.setContentsMargins(10, 3, 6, 3)
+        row.setSpacing(4)
+        self.missing_label = QtWidgets.QLabel()
+        self.missing_label.setMinimumWidth(1)
+        row.addWidget(self.missing_label, 1)
+        row.addWidget(QtWidgets.QLabel("Show them as:"))
+        self.missing_group = QtWidgets.QButtonGroup(bar)
+        self.missing_buttons = {}
+        tips = {"nearest": "Hold the nearest frame that exists (like Nuke's 'nearest frame')",
+                "black": "Show a black frame", "checkerboard": "Show a checkerboard",
+                "skip": "Leave the gaps out: play only the frames that exist"}
+        for mode, text in MISSING_MODES.items():
+            b = QtWidgets.QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setAutoRaise(True)
+            b.setFocusPolicy(QtCore.Qt.NoFocus)
+            b.setToolTip(tips[mode])
+            b.clicked.connect(lambda _=False, m=mode: self.set_missing_mode(m))
+            self.missing_group.addButton(b)
+            self.missing_buttons[mode] = b
+            row.addWidget(b)
+        row.addSpacing(10)
+        self.missing_default = QtWidgets.QToolButton()
+        self.missing_default.setText("Make default")
+        self.missing_default.setAutoRaise(True)
+        self.missing_default.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.missing_default.clicked.connect(self._save_missing_default)
+        row.addWidget(self.missing_default)
+        close = QtWidgets.QToolButton()
+        close.setText("✕")
+        close.setAutoRaise(True)
+        close.setFocusPolicy(QtCore.Qt.NoFocus)
+        close.setToolTip("Hide (the 'missing' button bottom right brings it back)")
+        close.clicked.connect(self._dismiss_missing)
+        row.addWidget(close)
+        bar.hide()
+        return bar
+
+    def _missing_loaders(self):
+        return [("AB"[s], L) for s, L in enumerate(self.loaders) if L is not None and L.seq.missing]
+
+    def _update_missing_ui(self, force_show=False):
+        gaps = self._missing_loaders()
+        if not gaps:
+            self.missing_bar.hide()
+            self.missing_btn.hide()
+            return
+        both = self.loaders[0] is not None and self.loaders[1] is not None
+        parts = []
+        for side, L in gaps:
+            k = len(L.seq.missing)
+            who = f"{side}: " if both else ""
+            parts.append(f"{who}{k} frame{'s' if k != 1 else ''} missing ({frame_ranges(L.seq.missing)})")
+        self.missing_label.setText("⚠  " + "    ".join(parts))
+        self.missing_label.setToolTip("\n".join(f"{side}: {L.seq.label}\nmissing {frame_ranges(L.seq.missing, 60)}"
+                                                for side, L in gaps))
+        self.missing_buttons[self.missing_mode].setChecked(True)
+        is_default = self.cfg.get("missing_frames", "nearest") == self.missing_mode
+        self.missing_default.setEnabled(not is_default)
+        self.missing_default.setText("Default" if is_default else "Make default")
+        total = sum(len(L.seq.missing) for _, L in gaps)
+        self.missing_btn.setText(f"{total} missing")
+        key = tuple(L.seq.label + L.seq.directory for _, L in gaps)
+        if force_show:
+            self.missing_dismissed.discard(key)
+        show = key not in self.missing_dismissed
+        self.missing_bar.setVisible(show)
+        self.missing_btn.setVisible(not show)
+
+    def _dismiss_missing(self):
+        self.missing_dismissed.add(tuple(L.seq.label + L.seq.directory for _, L in self._missing_loaders()))
+        self._update_missing_ui()
+
+    def _save_missing_default(self):
+        self.cfg["missing_frames"] = self.missing_mode
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as fh:
+                data = json.load(fh)
+            data["missing_frames"] = self.missing_mode
+            with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, "RamPlayer", f"Could not save the setting:\n{exc}")
+            return
+        self.toast(f"Missing frames: '{MISSING_MODES[self.missing_mode]}' from now on")
+        self._update_missing_ui()
+
+    def set_missing_mode(self, mode):
+        """Switch how gaps show. Frames already in RAM are kept (no reload)."""
+        if mode == self.missing_mode:
+            self._update_missing_ui()
+            return
+        old_master = self.master()
+        keep = None
+        if old_master is not None:
+            num = lambda i: old_master.frames[i].num if i is not None else None
+            keep = (num(self.cur), num(self.in_idx), num(self.out_idx))
+        self.missing_mode = mode
+        for slot, L in enumerate(self.loaders):
+            if L is None or not L.seq.missing or L.seq.movie:
+                continue
+            frames = frames_for(L.seq, mode)
+            cur_num = L.frames[self.map_idx(L, self.cur) or 0].num
+            start = next((i for i, f in enumerate(frames) if f.num >= cur_num), 0)
+            new = Loader(L.seq, self.cfg, self.force_copy, start=start, mode=mode, frames=frames, reuse=L)
+            new.changed.connect(self._on_loaded)
+            L.stop()
+            self.retired.append(L)
+            self.loaders[slot] = new
+        master = self.master()
+        if master is not None and keep is not None:
+            def idx(n):  # the same frame number, or the next one that exists
+                if n is None:
+                    return None
+                return master.num_to_idx.get(n, next((i for i, f in enumerate(master.frames) if f.num >= n),
+                                                     master.n - 1))
+            self.cur, self.in_idx, self.out_idx = idx(keep[0]), idx(keep[1]), idx(keep[2])
+        active = [l for l in self.loaders if l]
+        for l in active:
+            l.set_limit(self.cfg["ram_limit_gb"] * GB / len(active))
+        self._update_offset()
+        self._reanchor()
+        self._frame_changed()
+        self._update_status()
+        self._update_missing_ui()
+        self.toast(f"Missing frames: {MISSING_MODES[mode]}")
+
+    def missing_note(self):
+        """Text for the viewer when the frame on screen is a gap, else ''."""
+        notes = []
+        both = self.loaders[0] is not None and self.loaders[1] is not None
+        for s in self._needed_slots():
+            L = self.loaders[s]
+            idx = self.map_idx(L, self.cur) if L is not None else None
+            if idx is None or idx not in L.holes:
+                continue
+            who = "AB"[s] + ": " if both else ""
+            num = L.frames[idx].num
+            if L.mode == "nearest":
+                notes.append(f"{who}frame {num} missing, showing {L.frames[L.nearest[idx]].num}")
+            else:
+                notes.append(f"{who}frame {num} missing")
+        return "    ".join(notes)
 
     def view_mode(self):
         """What the viewer shows: 0 A, 1 B, 2 wipe, 3 difference (2/3 need both)."""
@@ -2638,7 +2922,40 @@ def export_stem(label: str) -> str:
     return stem.strip("._- ") or "export"
 
 
-EXPORT_LOG = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "RamPlayer", "export_log.txt")
+LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "RamPlayer")
+EXPORT_LOG = os.path.join(LOG_DIR, "export_log.txt")
+ERROR_LOG = os.path.join(LOG_DIR, "error_log.txt")
+LAUNCH_LOG = os.path.join(LOG_DIR, "launch_log.txt")
+
+
+def log_line(path, text):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {text.rstrip()}\n")
+    except OSError:
+        pass
+
+
+def install_error_hook():
+    """Running in the background (pythonw) there is no console, so an error would
+    vanish and a launch would just seem to do nothing. Log it and say so."""
+    def hook(etype, value, tb):
+        log_line(ERROR_LOG, "".join(traceback.format_exception(etype, value, tb)))
+        if sys.__stderr__ is not None:
+            traceback.print_exception(etype, value, tb)
+        if QtWidgets.QApplication.instance() is not None and not hook.busy \
+                and threading.current_thread() is threading.main_thread():
+            hook.busy = True
+            try:
+                QtWidgets.QMessageBox.critical(None, "RamPlayer error",
+                                               f"{etype.__name__}: {value}\n\nDetails saved in\n{ERROR_LOG}")
+            finally:
+                hook.busy = False
+    hook.busy = False
+    sys.excepthook = hook
+    threading.excepthook = lambda a: log_line(
+        ERROR_LOG, "".join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback)))
 
 
 class ExportJob(QtCore.QObject):
@@ -3047,6 +3364,7 @@ class Background(QtCore.QObject):
         sock.flush()
         sock.disconnectFromServer()
         argv = lines[1:]
+        log_line(LAUNCH_LOG, "background: " + " ".join(argv))
         args = unique_sequences([a for a in argv if not a.startswith("-")])
         if "--quit" in argv:
             QtCore.QTimer.singleShot(0, self.quit)
@@ -3102,6 +3420,8 @@ def main(argv):
     args = unique_sequences(args)
     use_background = (background_only or load_config().get("background_mode", True)) \
         and not selftest and "--standalone" not in argv
+    install_error_hook()
+    log_line(LAUNCH_LOG, "start: " + " ".join(argv[1:]))
 
     if sys.platform == "win32":  # own taskbar icon instead of Python's
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RamPlayer")
