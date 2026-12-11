@@ -43,6 +43,8 @@ To **uninstall**, double-click `uninstall.bat`. Then delete the folder, and `C:\
 
 **Movies** (MP4, MOV, ...) start playing straight away, like Windows' own player, and keep caching into RAM ahead of the playhead. Once cached they loop, scrub and step instantly.
 
+**Timeline:** click or drag on the bar to scrub. Click the orange frame number under it (or press Ctrl+G) to type a frame. Set in/out with I and O, then drag either mark to move it; each shows its frame number.
+
 Every launch opens its own window. To compare two versions, open one and then:
 - press **Ctrl+Shift+O** to pick B, or
 - drop B on the right half of the window, or

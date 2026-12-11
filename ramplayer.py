@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import ctypes
 import hashlib
+import html
 import json
 import math
 import os
@@ -1074,12 +1075,55 @@ class Viewer(QOpenGLWindow):
 # Timeline
 # --------------------------------------------------------------------------
 
+class FrameEdit(QtWidgets.QSpinBox):
+    """The box that opens over the current frame number when it is clicked (or Ctrl+G).
+    Enter jumps to the typed frame; Escape or clicking elsewhere closes it."""
+
+    def __init__(self, timeline):
+        super().__init__(timeline)
+        self.setRange(-999999, 9999999)
+        self.setKeyboardTracking(False)  # jump on Enter, not on every digit
+        self.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+        self.setAlignment(QtCore.Qt.AlignCenter)
+        self.setFocusPolicy(QtCore.Qt.ClickFocus)
+        self.setStyleSheet("QSpinBox { background:#1b1b1b; color:#ffd27a; border:1px solid #ffbe32;"
+                           " border-radius:3px; font-weight:bold; padding:0; }")
+        self.hide()
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self.close_box()
+
+    def close_box(self):
+        self.hide()
+        self.parent().update()
+
+
 class Timeline(QtWidgets.QWidget):
+    """Cache bar, playhead, in/out marks and frame numbers.
+
+    Rows, top to bottom: in/out tags (when set), the bar (cached frames, plus B's in
+    blue), then first frame | current frame | last frame. Click the current frame to
+    type one; drag an in/out mark to move it; click or drag anywhere else to scrub.
+    """
+    TAG_H = 14   # in/out tag row
+    BAR_H = 16   # cache bar
+    LABEL_H = 16  # frame numbers
+    GRAB = 6     # px either side of an in/out line that grabs it
+
+    PLAYHEAD = QtGui.QColor(255, 190, 50)
+    MARK = QtGui.QColor(235, 235, 235)
+
     def __init__(self, player):
         super().__init__()
         self.p = player
-        self.setFixedHeight(34)
+        self.setFixedHeight(self.TAG_H + self.BAR_H + self.LABEL_H + 2)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.setMouseTracking(True)
+        self.drag = None  # "in", "out" or "seek" while the mouse is down
+        self.editor = FrameEdit(self)
+        self.editor.valueChanged.connect(self._typed)
+        self.setToolTip("")
 
     @staticmethod
     def _runs(indices):
@@ -1096,62 +1140,225 @@ class Timeline(QtWidgets.QWidget):
             runs.append((start, prev))
         return runs
 
+    # -- geometry
+    def _fw(self):
+        master = self.p.master()
+        return self.width() / master.n if master is not None else 1.0
+
+    def _bar_top(self):
+        return self.TAG_H
+
+    def _label_top(self):
+        return self.TAG_H + self.BAR_H + 1
+
+    def _marks(self):
+        """{"in": x, "out": x} for the marks that are set."""
+        fw, out = self._fw(), {}
+        if self.p.in_idx is not None:
+            out["in"] = self.p.in_idx * fw
+        if self.p.out_idx is not None:
+            out["out"] = (self.p.out_idx + 1) * fw
+        return out
+
+    def _current_rect(self):
+        master = self.p.master()
+        text = str(master.frames[self.p.cur].num) if master is not None else ""
+        fm = QtGui.QFontMetrics(self._bold())
+        w = max(52, fm.horizontalAdvance(text) + 22)
+        return QtCore.QRectF((self.width() - w) / 2, self._label_top(), w, self.LABEL_H)
+
+    def _bold(self):
+        f = QtGui.QFont(self.font())
+        f.setBold(True)
+        return f
+
+    # -- drawing
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, False)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QtGui.QColor(30, 30, 30))
         master = self.p.master()
         if master is None:
             return
-        n = master.n
-        fw = w / n
+        n, fw = master.n, self._fw()
+        top, bh = self._bar_top(), self.BAR_H
+        p.fillRect(QtCore.QRectF(0, top, w, bh), QtGui.QColor(22, 22, 22))
 
         def bar(indices, y, hh, color):
             for a, b in self._runs(indices):
                 p.fillRect(QtCore.QRectF(a * fw, y, (b - a + 1) * fw, hh), color)
 
-        bar(list(master.inflight), 4, 10, QtGui.QColor(170, 150, 40))
-        bar(list(master.cache), 4, 10, QtGui.QColor(60, 150, 70))
-        bar(list(master.failed), 4, 10, QtGui.QColor(190, 50, 50))
+        bar(list(master.inflight), top + 2, 9, QtGui.QColor(170, 150, 40))
+        bar(list(master.cache), top + 2, 9, QtGui.QColor(60, 150, 70))
+        bar(list(master.failed), top + 2, 9, QtGui.QColor(190, 50, 50))
         other = self.p.loaders[1] if master is self.p.loaders[0] else None
         if other is not None:
             cached = set(other.cache)
             got = [i for i in range(n) if self.p.map_idx(other, i) in cached]
-            bar(got, 15, 4, QtGui.QColor(70, 120, 200))
+            bar(got, top + 12, 3, QtGui.QColor(70, 120, 200))
 
+        # playhead: a block one frame wide (at least 2 px), kept inside the bar so it
+        # never covers the frame numbers
+        x0 = self.p.cur * fw
+        pw = max(2.0, fw)
+        if pw > 2:
+            fill = QtGui.QColor(self.PLAYHEAD)
+            fill.setAlpha(150)
+            p.fillRect(QtCore.QRectF(x0, top, pw, bh), fill)
+            p.fillRect(QtCore.QRectF(x0, top, 2, bh), self.PLAYHEAD)
+            p.fillRect(QtCore.QRectF(x0 + pw - 2, top, 2, bh), self.PLAYHEAD)
+        else:
+            p.fillRect(QtCore.QRectF(x0 + fw / 2 - 1, top, 2, bh), self.PLAYHEAD)
+
+        # in/out: dim outside the range, a line at each mark, its frame number on a tag
         lo, hi = self.p.play_range()
-        if (lo, hi) != (0, n - 1):  # dim outside the in/out range, mark the ends
+        marks = self._marks()
+        if marks:
             shade = QtGui.QColor(0, 0, 0, 150)
-            p.fillRect(QtCore.QRectF(0, 0, lo * fw, 20), shade)
-            p.fillRect(QtCore.QRectF((hi + 1) * fw, 0, w - (hi + 1) * fw, 20), shade)
-            p.setPen(QtGui.QPen(QtGui.QColor(230, 230, 230), 2))
-            p.drawLine(QtCore.QPointF(lo * fw, 0), QtCore.QPointF(lo * fw, 20))
-            p.drawLine(QtCore.QPointF((hi + 1) * fw, 0), QtCore.QPointF((hi + 1) * fw, 20))
+            p.fillRect(QtCore.QRectF(0, top, lo * fw, bh), shade)
+            p.fillRect(QtCore.QRectF((hi + 1) * fw, top, w - (hi + 1) * fw, bh), shade)
+        p.setFont(self._bold())
+        fm = p.fontMetrics()
+        tags = {}
+        for which, x in marks.items():
+            num = master.frames[self.p.in_idx if which == "in" else self.p.out_idx].num
+            text = f"{'In' if which == 'in' else 'Out'} {num}"
+            tw = fm.horizontalAdvance(text) + 12
+            # the tag sits inside the range, hanging off its line: In to the right, Out to the left
+            tx = x if which == "in" else x - tw
+            tags[which] = [tx, tw, text, x]
+        if "in" in tags and "out" in tags:
+            a, b = tags["in"], tags["out"]
+            if a[0] + a[1] > b[0]:  # too close: flip both to the outside
+                a[0], b[0] = a[3] - a[1], b[3]
+        for which, (tx, tw, text, x) in tags.items():
+            tx = min(max(0.0, tx), w - tw)
+            active = self.drag == which
+            p.fillRect(QtCore.QRectF(x - 1, 0, 2, top + bh), self.MARK)
+            r = QtCore.QRectF(tx, 0, tw, self.TAG_H - 1)
+            p.fillRect(r, QtGui.QColor(255, 210, 120) if active else self.MARK)
+            p.setPen(QtGui.QColor(20, 20, 20))
+            p.drawText(r, QtCore.Qt.AlignCenter, text)
 
-        x = (self.p.cur + 0.5) * fw
-        p.setPen(QtGui.QPen(QtGui.QColor(255, 190, 50), max(2.0, fw)))
-        p.drawLine(QtCore.QPointF(x, 0), QtCore.QPointF(x, 20))
-        p.setPen(QtGui.QColor(170, 170, 170))
-        f0, f1 = master.frames[lo].num, master.frames[hi].num
-        p.drawText(QtCore.QRectF(4, 19, w - 8, 15), QtCore.Qt.AlignLeft, str(f0))
-        p.drawText(QtCore.QRectF(4, 19, w - 8, 15), QtCore.Qt.AlignRight, str(f1))
-        p.setPen(QtGui.QColor(255, 210, 120))
-        p.drawText(QtCore.QRectF(4, 19, w - 8, 15), QtCore.Qt.AlignHCenter,
-                   str(master.frames[self.p.cur].num))
+        # frame numbers: first and last of the clip at the ends, the current one in the middle
+        ly = self._label_top()
+        p.setFont(self.font())
+        p.setPen(QtGui.QColor(150, 150, 150))
+        cur = self._current_rect()
+        first, last = str(master.frames[0].num), str(master.frames[-1].num)
+        lfm = p.fontMetrics()
+        if lfm.horizontalAdvance(first) + 8 < cur.left():
+            p.drawText(QtCore.QRectF(4, ly, w - 8, self.LABEL_H), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, first)
+        if w - lfm.horizontalAdvance(last) - 8 > cur.right():
+            p.drawText(QtCore.QRectF(4, ly, w - 8, self.LABEL_H), QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, last)
+        if not self.editor.isVisible():
+            hover = self.underMouse() and cur.contains(self.mapFromGlobal(QtGui.QCursor.pos()).toPointF())
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setPen(QtGui.QPen(self.PLAYHEAD if hover else QtGui.QColor(110, 90, 40), 1))
+            p.setBrush(QtGui.QColor(60, 48, 20) if hover else QtGui.QColor(40, 34, 22))
+            p.drawRoundedRect(cur.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+            p.setFont(self._bold())
+            p.setPen(QtGui.QColor(255, 210, 120))
+            p.drawText(cur, QtCore.Qt.AlignCenter, str(master.frames[self.p.cur].num))
 
-    def _seek(self, e):
+    # -- typing a frame number
+    def edit_frame(self):
         master = self.p.master()
         if master is None:
             return
-        idx = int(e.position().x() / max(1, self.width()) * master.n)
-        self.p.seek(min(master.n - 1, max(0, idx)))
+        self.editor.blockSignals(True)
+        self.editor.setValue(master.frames[self.p.cur].num)
+        self.editor.blockSignals(False)
+        self.editor.setGeometry(self._current_rect().toAlignedRect().adjusted(-6, 0, 6, 0))
+        self.editor.show()
+        self.editor.setFocus()
+        self.editor.selectAll()
+        self.update()
+
+    def _typed(self, num):
+        self.p.goto_frame_number(num)
+
+    # -- mouse
+    def _idx_at(self, x):
+        master = self.p.master()
+        return min(master.n - 1, max(0, int(x / max(1, self.width()) * master.n)))
+
+    def _mark_at(self, pos):
+        """The in/out mark under the mouse: its line, or its tag."""
+        best = None
+        for which, x in self._marks().items():
+            d = abs(pos.x() - x)
+            if d <= self.GRAB and (best is None or d < best[1]):
+                best = (which, d)
+        if best is None and pos.y() < self.TAG_H:  # on a tag
+            master = self.p.master()
+            fm = QtGui.QFontMetrics(self._bold())
+            for which, x in self._marks().items():
+                num = master.frames[self.p.in_idx if which == "in" else self.p.out_idx].num
+                tw = fm.horizontalAdvance(f"{'In' if which == 'in' else 'Out'} {num}") + 12
+                lo, hi = (x, x + tw) if which == "in" else (x - tw, x)
+                if lo <= pos.x() <= hi:
+                    return which
+        return best[0] if best else None
 
     def mousePressEvent(self, e):
-        self._seek(e)
+        if self.p.master() is None or e.button() != QtCore.Qt.LeftButton:
+            return
+        pos = e.position()
+        if self._current_rect().contains(pos):
+            self.edit_frame()
+            return
+        self.drag = self._mark_at(pos) or "seek"
+        self._drag_to(pos.x())
 
     def mouseMoveEvent(self, e):
-        if e.buttons() & QtCore.Qt.LeftButton:
-            self._seek(e)
+        if self.p.master() is None:
+            return
+        pos = e.position()
+        if self.drag and e.buttons() & QtCore.Qt.LeftButton:
+            self._drag_to(pos.x())
+            return
+        if self._current_rect().contains(pos):
+            self.setCursor(QtCore.Qt.IBeamCursor)
+            self.setToolTip(f"Click to type a frame number  [{self.p._keys_for('goto_frame')}]")
+        elif self._mark_at(pos):
+            self.setCursor(QtCore.Qt.SizeHorCursor)
+            self.setToolTip("Drag to move")
+        else:
+            self.unsetCursor()
+            self.setToolTip("")
+        self.update()
+
+    def leaveEvent(self, e):
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        which, self.drag = self.drag, None
+        if which in ("in", "out"):
+            lo, hi = self.p.play_range()
+            master = self.p.master()
+            self.p.toast(f"Playing {master.frames[lo].num}-{master.frames[hi].num}")
+        self.update()
+
+    def _drag_to(self, x):
+        master = self.p.master()
+        if self.drag == "seek":
+            self.p.seek(self._idx_at(x))
+            return
+        fw = self._fw()
+        if self.drag == "in":
+            idx = int(round(x / fw))
+            limit = self.p.out_idx if self.p.out_idx is not None else master.n - 1
+            self.p.set_in_out(min(max(0, idx), limit), self.p.out_idx)
+            shown = self.p.in_idx
+        else:
+            idx = int(round(x / fw)) - 1
+            limit = self.p.in_idx if self.p.in_idx is not None else 0
+            self.p.set_in_out(self.p.in_idx, max(min(master.n - 1, idx), limit))
+            shown = self.p.out_idx
+        if not self.p.playing:  # show the frame the mark is on while dragging
+            self.p.seek(shown)
 
 
 # --------------------------------------------------------------------------
@@ -1268,16 +1475,8 @@ class Player(QtWidgets.QMainWindow):
         bar.addWidget(self.fps_up)
         self.toolbar = self._build_toolbar()
 
-        # Frame number field, next to the timeline so it is visible with the tool bar hidden.
-        self.frame_box = QtWidgets.QSpinBox()
-        self.frame_box.setRange(-999999, 9999999)
-        self.frame_box.setKeyboardTracking(False)  # jump on Enter, not on every digit
-        self.frame_box.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
-        self.frame_box.setAlignment(QtCore.Qt.AlignCenter)
-        self.frame_box.setFixedWidth(76)
-        self.frame_box.setFocusPolicy(QtCore.Qt.ClickFocus)
-        self.frame_box.setToolTip(f"Frame number: type one and press Enter  ({self._keys_for('goto_frame')})")
-        self.frame_box.valueChanged.connect(self.goto_frame_number)
+        # Frame number field: opens over the current frame number on the timeline.
+        self.frame_box = self.timeline.editor
 
         self.tools_toggle = QtWidgets.QToolButton()
         self.tools_toggle.setFocusPolicy(QtCore.Qt.NoFocus)
@@ -1289,7 +1488,6 @@ class Player(QtWidgets.QMainWindow):
         timeline_row.setSpacing(4)
         timeline_row.addWidget(self.tools_toggle)
         timeline_row.addWidget(self.timeline, 1)
-        timeline_row.addWidget(self.frame_box)
 
         central = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(central)
@@ -1390,31 +1588,61 @@ class Player(QtWidgets.QMainWindow):
             "zoom_100": t("zoom_100", "1:1", None, "100%"),
             "help": t("help", "?", None, "All keys", width=24),
         }
-        groups = [["open_a", "open_b"],
-                  ["first_frame", "prev_frame", "play_pause", "next_frame", "last_frame", "loop"],
-                  ["speed_down", "speed_reset", "speed_up"],
-                  ["set_in", "set_out", "clear_in_out"],
-                  ["wipe", "flip_ab", "difference", "swap_ab", "version_prev_b", "version_next_b"],
-                  ["channel_r", "channel_g", "channel_b", "channel_a"],
-                  ["exposure_down", "reset_exposure", "exposure_up", "gamma_down", "reset_gamma", "gamma_up"],
-                  ["fit_width", "fit_height", "zoom_100", "help"]]
+        # Three sections: the transport buttons sit in the exact middle of the bar,
+        # the rest fill out to the left and right edges.
+        left = [["open_a", "open_b"],
+                ["wipe", "flip_ab", "difference", "swap_ab", "version_prev_b", "version_next_b"],
+                None,  # stretch: what follows hugs the middle
+                ["set_in", "set_out", "clear_in_out"],
+                ["speed_down", "speed_reset", "speed_up"]]
+        middle = [["first_frame", "prev_frame", "play_pause", "next_frame", "last_frame"]]
+        right = [["loop"],
+                 ["channel_r", "channel_g", "channel_b", "channel_a"],
+                 ["exposure_down", "reset_exposure", "exposure_up", "gamma_down", "reset_gamma", "gamma_up"],
+                 None,
+                 ["fit_width", "fit_height", "zoom_100", "help"]]
+
+        def section(groups, lead=False, trail=False):
+            box = QtWidgets.QHBoxLayout()
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(1)
+            prev = None
+            items = ([None] if lead else []) + groups + ([None] if trail else [])
+            for group in items:
+                if group is None:
+                    box.addStretch(1)
+                    prev = None
+                    continue
+                if prev is not None:
+                    line = QtWidgets.QFrame()
+                    line.setFrameShape(QtWidgets.QFrame.VLine)
+                    line.setStyleSheet("color:#444;")
+                    box.addSpacing(6)
+                    box.addWidget(line)
+                    box.addSpacing(6)
+                for name in group:
+                    box.addWidget(self.tb[name])
+                prev = group
+            return box
+
+        def divider():
+            line = QtWidgets.QFrame()
+            line.setFrameShape(QtWidgets.QFrame.VLine)
+            line.setStyleSheet("color:#444;")
+            return line
+
         w = QtWidgets.QWidget()
-        row = QtWidgets.QHBoxLayout(w)
-        row.setContentsMargins(6, 2, 6, 0)
-        row.setSpacing(1)
-        for gi, group in enumerate(groups):
-            if gi:
-                line = QtWidgets.QFrame()
-                line.setFrameShape(QtWidgets.QFrame.VLine)
-                line.setStyleSheet("color:#444;")
-                row.addSpacing(6)
-                row.addWidget(line)
-                row.addSpacing(6)
-            for name in group:
-                row.addWidget(self.tb[name])
-            if gi == 1:
-                row.addStretch(1)
-        row.addStretch(1)
+        grid = QtWidgets.QGridLayout(w)
+        grid.setContentsMargins(6, 2, 6, 0)
+        grid.setHorizontalSpacing(8)
+        grid.addLayout(section(left), 0, 0)
+        grid.addWidget(divider(), 0, 1)
+        grid.addLayout(section(middle), 0, 2)
+        grid.addWidget(divider(), 0, 3)
+        grid.addLayout(section(right), 0, 4)
+        grid.setColumnStretch(0, 1)  # equal stretch either side keeps the middle centred
+        grid.setColumnStretch(4, 1)
+        self._toolbar_grid = grid
         return w
 
     def _show_tools(self, show):
@@ -1458,8 +1686,7 @@ class Player(QtWidgets.QMainWindow):
         self._sync_toolbar()
 
     def act_goto_frame(self):
-        self.frame_box.setFocus()
-        self.frame_box.selectAll()
+        self.timeline.edit_frame()
 
     # -- keys
     @staticmethod
@@ -1699,11 +1926,6 @@ class Player(QtWidgets.QMainWindow):
         self.timeline.update()
         if self.mouse:
             self._update_pixel()
-        master = self.master()
-        if master is not None and not self.frame_box.hasFocus():
-            self.frame_box.blockSignals(True)
-            self.frame_box.setValue(master.frames[self.cur].num)
-            self.frame_box.blockSignals(False)
 
     def _on_loaded(self):
         self.timeline.update()
@@ -1846,6 +2068,15 @@ class Player(QtWidgets.QMainWindow):
         self._reanchor()
         self.timeline.update()
         self.toast(f"{which.title()} point set: playing {master.frames[lo].num}-{master.frames[hi].num}")
+
+    def set_in_out(self, in_idx, out_idx):
+        """Set both marks (master indices, None = clip end), e.g. while dragging one."""
+        if (in_idx, out_idx) == (self.in_idx, self.out_idx):
+            return
+        self.in_idx, self.out_idx = in_idx, out_idx
+        self._reanchor()
+        self.timeline.update()
+        self._update_status()
 
     def act_set_in(self):
         self._set_in_out("in")
@@ -2080,23 +2311,101 @@ class Player(QtWidgets.QMainWindow):
     def act_fullscreen(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
+    HELP_SECTIONS = [
+        ("Playback", [("play_pause", "Play / pause"), ("prev_frame", "Back one frame"),
+                      ("next_frame", "Forward one frame"), ("first_frame", "First frame (or in point)"),
+                      ("last_frame", "Last frame (or out point)"), ("goto_frame", "Type a frame number"),
+                      ("loop", "Loop / play once"), ("speed_down", "Slower"), ("speed_up", "Faster"),
+                      ("speed_reset", "Normal speed")]),
+        ("In / out", [("set_in", "Set in point"), ("set_out", "Set out point"),
+                      ("clear_in_out", "Clear in and out"), (None, "Drag a mark on the timeline to move it")]),
+        ("Compare A / B", [("wipe", "Wipe A | B"), ("flip_ab", "Show A or B"), ("difference", "Difference |A − B|"),
+                           ("swap_ab", "Swap A and B"), ("version_next_b", "Next version as B"),
+                           ("version_prev_b", "Previous version as B"), ("version_next_a", "Next version as A"),
+                           ("version_prev_a", "Previous version as A")]),
+        ("Colour", [("channel_r", "Red"), ("channel_g", "Green"), ("channel_b", "Blue"), ("channel_a", "Alpha"),
+                    (None, "Press a channel again for RGB"), ("exposure_up", "Exposure up"),
+                    ("exposure_down", "Exposure down"), ("gamma_up", "Gamma up"), ("gamma_down", "Gamma down"),
+                    ("reset_grade", "Reset exposure and gamma"), ("toggle_srgb", "sRGB view / raw values")]),
+        ("View", [("fit_width", "Fit width"), ("fit_height", "Fit height"), ("zoom_100", "100%"),
+                  ("zoom_in", "Zoom in"), ("zoom_out", "Zoom out"), ("fullscreen", "Full screen")]),
+        ("Files", [("open_a", "Open as A"), ("open_b", "Open as B"), ("export_mp4", "Export in/out to MP4"),
+                   ("help", "This help"), ("quit", "Close the window")]),
+        ("Mouse", [("@Wheel", "Zoom"), ("@Middle-drag", "Pan"), ("@Alt+Left-drag", "Pan"),
+                   ("@Alt+Middle-drag", "Zoom"), ("@Left-drag", "Move the wipe (wipe on)"),
+                   ("@Drop a clip", "Left half = A, right half = B")]),
+    ]
+
     def act_help(self):
-        rows = []
-        for action, seqs in self.cfg["keys"].items():
-            if not hasattr(self, "act_" + action):
-                continue
-            seqs = [seqs] if isinstance(seqs, str) else seqs
-            rows.append(f"{action.replace('_', ' '):<16} {', '.join(seqs)}")
-        rows += ["", "wheel / Alt+middle-drag     zoom", "middle-drag / Alt+left-drag pan",
-                 "left-drag (wipe on)         move wipe",
-                 "drop a clip                 left half = A, right half = B",
-                 "", "R G B A: press again for RGB.  Ctrl+Up/Down: next/previous version as B.",
-                 "To MP4 exports the in/out range, ignoring exposure/gamma/channel.",
-                 "", f"Edit keys in {CONFIG_PATH}"]
-        box = QtWidgets.QMessageBox(self)
-        box.setWindowTitle("RamPlayer keys")
-        box.setText("<pre>" + "\n".join(rows) + "</pre>")
-        box.exec()
+        keys = self.cfg["keys"]
+
+        def chips(seqs):
+            return " ".join(f"<span class='k'>&nbsp;{html.escape(k)}&nbsp;</span>" for k in seqs)
+
+        def section(title, rows):
+            out = [f"<h3>{title}</h3><table>"]
+            for action, label in rows:
+                if action is None:
+                    out.append(f"<tr><td colspan='2' class='note'>{html.escape(label)}</td></tr>")
+                    continue
+                if action.startswith("@"):
+                    seqs = [action[1:]]
+                else:
+                    seqs = keys.get(action)
+                    if not seqs:
+                        continue
+                    seqs = [seqs] if isinstance(seqs, str) else seqs
+                out.append(f"<tr><td class='keys' width='132'>{chips(seqs)}</td><td>{html.escape(label)}</td></tr>")
+            out.append("</table>")
+            return "".join(out)
+
+        listed = {a for _, rows in self.HELP_SECTIONS for a, _ in rows if a}
+        extra = [(a, a.replace("_", " ").capitalize()) for a in keys
+                 if a not in listed and hasattr(self, "act_" + a)]
+        sections = self.HELP_SECTIONS + ([("Other", extra)] if extra else [])
+        # three columns, filled in order, each up to about a third of the rows
+        total = sum(len(rows) + 2 for _, rows in sections)
+        cols, size = [[]], 0
+        for title, rows in sections:
+            if size and size + (len(rows) + 2) / 2 > total / 3 and len(cols) < 3:
+                cols.append([])
+                size = 0
+            cols[-1].append(section(title, rows))
+            size += len(rows) + 2
+        while len(cols) < 3:
+            cols.append([])
+        page = f"""
+        <style>
+          body {{ color:#d8d8d8; font-size:10pt; }}
+          h3 {{ color:#ffbe32; font-size:10pt; margin:12px 0 4px 0; }}
+          td {{ padding:2px 6px 2px 0; vertical-align:middle; }}
+          td.keys {{ white-space:nowrap; padding-right:14px; }}
+          td.note {{ color:#8a8a8a; font-style:italic; }}
+          .k {{ background-color:#3a3a3a; color:#f0f0f0; font-family:Consolas,monospace; }}
+          .foot {{ color:#8a8a8a; }}
+        </style>
+        <table width='100%'><tr>{''.join(
+            f"<td width='33%' style='vertical-align:top; padding-right:22px'>{''.join(c)}</td>" for c in cols)}
+        </tr></table>
+        <p class='foot'>To MP4 exports the in/out range as shown, without exposure, gamma or channel changes.<br>
+        Change any key in <a href='file:///{CONFIG_PATH.replace(os.sep, "/")}'>config.json</a>.</p>
+        """
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("RamPlayer keys")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 8, 14, 12)
+        view = QtWidgets.QTextBrowser()
+        view.setOpenExternalLinks(True)
+        view.setFrameShape(QtWidgets.QFrame.NoFrame)
+        view.setStyleSheet("QTextBrowser { background:transparent; }")
+        view.setHtml(page)
+        lay.addWidget(view)
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        close.rejected.connect(dlg.reject)
+        lay.addWidget(close)
+        dlg.resize(1080, 600)
+        self._help = dlg  # tests close it
+        dlg.exec()
 
     def act_quit(self):
         self.close()
@@ -2320,10 +2629,14 @@ class KeyFilter(QtCore.QObject):
                     if isinstance(focus, QtWidgets.QAbstractSpinBox):
                         focus.interpretText()  # apply the typed value
                     self.player.setFocus()
+                    if isinstance(focus, FrameEdit):
+                        focus.close_box()
                     return True
                 if ev.key() == QtCore.Qt.Key_Escape:
                     self.player.setFocus()
-                    self.player._frame_changed()  # put the current frame back in the field
+                    if isinstance(focus, FrameEdit):
+                        focus.close_box()
+                    self.player._frame_changed()
                     return True
                 return False
             if obj.window() is self.player and self.player.handle_key(ev):
