@@ -159,24 +159,92 @@ def _scandir(directory):
         return []
 
 
+class MovieReader:
+    """ffmpeg decoding a movie to 8-bit RGB frames, read straight into numpy arrays.
+
+    Uses a 64 MB pipe: Windows' default pipe passes data a few KB at a time, which
+    held a 4000x4000 movie (48 MB a frame) to ~6 fps; with the big pipe the same file
+    comes through at ~38 fps, as fast as ffmpeg can decode it.
+    """
+    PIPE_BYTES = 64 << 20
+
+    def __init__(self, path):
+        import _winapi
+        import msvcrt
+        from imageio_ffmpeg._parsing import LogCatcher, parse_ffmpeg_header
+        self.proc = self.out = None
+        rh, wh = _winapi.CreatePipe(None, self.PIPE_BYTES)
+        wfd = msvcrt.open_osfhandle(wh, 0)
+        cmd = [ffmpeg().get_ffmpeg_exe(), "-nostdin", "-i", path, "-map", "0:v:0",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=wfd, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                         creationflags=0x08000000)  # CREATE_NO_WINDOW
+        except BaseException:
+            os.close(wfd)
+            _winapi.CloseHandle(rh)
+            raise
+        os.close(wfd)
+        self.out = open(msvcrt.open_osfhandle(rh, os.O_RDONLY), "rb", buffering=0)
+        log = LogCatcher(self.proc.stderr)
+        end = time.time() + 30.0  # a big header over a slow network can take a while
+        while log.is_alive() and not log.header and time.time() < end:
+            time.sleep(0.005)
+        if not log.header:
+            text = log.get_text(0.2)
+            self.close()
+            raise IOError(f"ffmpeg could not read {os.path.basename(path)}:\n{text[-600:]}")
+        self.meta = parse_ffmpeg_header(log.header)
+        w, h = self.meta["size"]
+        self.shape = (h, w, 3)
+        self.frame_bytes = w * h * 3
+
+    def read(self):
+        """The next frame as an (h, w, 3) uint8 array, or None at the end."""
+        arr = np.empty(self.shape, np.uint8)
+        view = memoryview(arr).cast("B")
+        got = 0
+        while got < self.frame_bytes:
+            n = self.out.readinto(view[got:])
+            if not n:
+                return None
+            got += n
+        return arr
+
+    def close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+        if self.out is not None:
+            self.out.close()
+            self.out = None
+        if self.proc is not None:
+            try:
+                self.proc.wait(5)
+            except Exception:
+                pass
+            self.proc = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def probe_movie(path: str) -> Sequence:
     """Read a movie's header (size, fps, length). The ffmpeg that read it is kept in
-    movie["gen"] so the loader can carry on decoding with it instead of starting a
+    movie["reader"] so the loader carries on decoding with it instead of starting a
     second one (each start re-reads the file's header: slow over the network). If
-    nobody loads the movie, the generator is dropped and ffmpeg is closed."""
-    gen = ffmpeg().read_frames(path, pix_fmt="rgb24")
-    try:
-        meta = next(gen)
-    except BaseException:
-        gen.close()
-        raise
+    nobody loads the movie, the reader is dropped and ffmpeg is closed."""
+    reader = MovieReader(path)
+    meta = reader.meta
     fps = float(meta.get("fps") or 25.0)
     count = max(1, int(round(float(meta.get("duration") or 0) * fps)))
     st = os.stat(path)
     frames = [FrameFile(i + 1, path, 0, st.st_mtime) for i in range(count)]
     directory, name = os.path.split(path)
     movie = {"fps": fps, "size": tuple(meta["size"]), "codec": str(meta.get("codec", "")).split(" ")[0],
-             "gen": gen}
+             "reader": reader}
     return Sequence(directory, name, frames, movie)
 
 
@@ -613,15 +681,15 @@ class Loader(QtCore.QObject):
         w, h = movie["size"]
         info = f"{w}x{h} {movie['codec']} {movie['fps']:g}fps"
         reason, i = "past the end of the movie", 0
-        gen = movie.pop("gen", None)  # the ffmpeg that read the header, already running
-        if gen is None:
-            gen = ffmpeg().read_frames(self.frames[0].path, pix_fmt="rgb24")
-            next(gen)
+        reader = movie.pop("reader", None)  # the ffmpeg that read the header, already running
         try:
-            for raw in gen:
-                if self.stopped or i >= self.n:
+            if reader is None:
+                reader = MovieReader(self.frames[0].path)
+            while not self.stopped and i < self.n:
+                arr = reader.read()
+                if arr is None:
                     break
-                img = Image(np.frombuffer(raw, np.uint8).reshape(h, w, 3), False, info)
+                img = Image(arr, False, info)
                 with self.cond:
                     if self.bytes + img.nbytes > self.limit:
                         reason = "RAM limit reached"
@@ -635,7 +703,8 @@ class Loader(QtCore.QObject):
         except Exception as exc:
             reason = str(exc)
         finally:
-            gen.close()
+            if reader is not None:
+                reader.close()
         with self.cond:
             if self.stopped:
                 return
