@@ -1396,6 +1396,39 @@ def _log_export(job, err):
         pass
 
 
+class ToolbarSeparator(QtWidgets.QFrame):
+    """A thin vertical line between tool groups, with room either side (less when compact)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFrameShape(QtWidgets.QFrame.VLine)
+        self.setStyleSheet("color:#444;")
+        self.set_compact(False)
+
+    def set_compact(self, compact):
+        self.setFixedWidth(7 if compact else 13)
+
+
+class ToolbarWidget(QtWidgets.QWidget):
+    """The tool bar. It never forces the window wider: as it narrows it tells the
+    player to compact or fold tools (Player._fit_toolbar)."""
+
+    def __init__(self, on_resize):
+        super().__init__()
+        self.on_resize = on_resize
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        return QtCore.QSize(200, super().sizeHint().height())
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.on_resize(e.size().width())
+
+
 class Player(QtWidgets.QMainWindow):
     def __init__(self, cfg, force_copy=False):
         super().__init__()
@@ -1431,8 +1464,10 @@ class Player(QtWidgets.QMainWindow):
         self.viewer = Viewer(self)
         self.timeline = Timeline(self)
         self.info = QtWidgets.QLabel()
+        self.info.setMinimumWidth(1)  # long file names get cut off rather than widen the window
         self.info.setStyleSheet("color:#bbb; font-family:Consolas,monospace;")
         self.state = QtWidgets.QLabel()
+        self.state.setMinimumWidth(1)
         self.state.setStyleSheet("color:#eee; font-family:Consolas,monospace;")
         self.state.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.fps_box = FpsBox()
@@ -1589,61 +1624,175 @@ class Player(QtWidgets.QMainWindow):
             "help": t("help", "?", None, "All keys", width=24),
         }
         # Three sections: the transport buttons sit in the exact middle of the bar,
-        # the rest fill out to the left and right edges.
-        left = [["open_a", "open_b"],
-                ["wipe", "flip_ab", "difference", "swap_ab", "version_prev_b", "version_next_b"],
+        # the rest fill out to the left and right edges. Each group has a name so it
+        # can be folded into the » menu when the window is too narrow (see _fit_toolbar).
+        left = [("open", ["open_a", "open_b"]),
+                ("compare", ["wipe", "flip_ab", "difference", "swap_ab"]),
+                ("versions", ["version_prev_b", "version_next_b"]),
                 None,  # stretch: what follows hugs the middle
-                ["set_in", "set_out", "clear_in_out"],
-                ["speed_down", "speed_reset", "speed_up"]]
-        middle = [["first_frame", "prev_frame", "play_pause", "next_frame", "last_frame"]]
-        right = [["loop"],
-                 ["channel_r", "channel_g", "channel_b", "channel_a"],
-                 ["exposure_down", "reset_exposure", "exposure_up", "gamma_down", "reset_gamma", "gamma_up"],
+                ("in_out", ["set_in", "set_out", "clear_in_out"]),
+                ("speed", ["speed_down", "speed_reset", "speed_up"])]
+        middle = [("transport", ["first_frame", "prev_frame", "play_pause", "next_frame", "last_frame"])]
+        right = [("loop", ["loop"]),
+                 ("channels", ["channel_r", "channel_g", "channel_b", "channel_a"]),
+                 ("exposure", ["exposure_down", "reset_exposure", "exposure_up"]),
+                 ("gamma", ["gamma_down", "reset_gamma", "gamma_up"]),
                  None,
-                 ["fit_width", "fit_height", "zoom_100", "help"]]
+                 ("fit", ["fit_width", "fit_height", "zoom_100"]),
+                 ("help", ["help"])]
+        self.tb_groups = {}   # name -> [buttons]
+        self.tb_seps = []     # (separator, section, position) for _fit_toolbar
+        self.tb_sections = []
 
-        def section(groups, lead=False, trail=False):
+        def section(groups):
             box = QtWidgets.QHBoxLayout()
             box.setContentsMargins(0, 0, 0, 0)
             box.setSpacing(1)
-            prev = None
-            items = ([None] if lead else []) + groups + ([None] if trail else [])
-            for group in items:
+            entries = []
+            for group in groups:
                 if group is None:
                     box.addStretch(1)
-                    prev = None
+                    entries.append(None)
                     continue
-                if prev is not None:
-                    line = QtWidgets.QFrame()
-                    line.setFrameShape(QtWidgets.QFrame.VLine)
-                    line.setStyleSheet("color:#444;")
-                    box.addSpacing(6)
-                    box.addWidget(line)
-                    box.addSpacing(6)
-                for name in group:
-                    box.addWidget(self.tb[name])
-                prev = group
+                name, members = group
+                sep = ToolbarSeparator()
+                box.addWidget(sep)
+                for m in members:
+                    box.addWidget(self.tb[m])
+                self.tb_groups[name] = [self.tb[m] for m in members]
+                entries.append((name, sep))
+            self.tb_sections.append((box, entries))
             return box
 
-        def divider():
-            line = QtWidgets.QFrame()
-            line.setFrameShape(QtWidgets.QFrame.VLine)
-            line.setStyleSheet("color:#444;")
-            return line
+        # the » menu: whatever doesn't fit
+        self.tb_more = QtWidgets.QToolButton()
+        self.tb_more.setText("»")
+        self.tb_more.setAutoRaise(True)
+        self.tb_more.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.tb_more.setMinimumHeight(26)
+        self.tb_more.setFixedWidth(26)
+        self.tb_more.setToolTip("More tools (the window is too narrow to show them all)")
+        self.tb_more.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.tb_more.setStyleSheet("QToolButton::menu-indicator { image:none; width:0; }")
+        more_menu = QtWidgets.QMenu(self.tb_more)
+        more_menu.aboutToShow.connect(lambda: self._fill_more_menu(more_menu))
+        self.tb_more.setMenu(more_menu)
+        self.tb_more.hide()
 
-        w = QtWidgets.QWidget()
+        w = ToolbarWidget(self._fit_toolbar)
         grid = QtWidgets.QGridLayout(w)
+        grid.setSizeConstraint(QtWidgets.QLayout.SetNoConstraint)  # don't set the bar's minimum width
         grid.setContentsMargins(6, 2, 6, 0)
-        grid.setHorizontalSpacing(8)
+        grid.setHorizontalSpacing(6)
         grid.addLayout(section(left), 0, 0)
-        grid.addWidget(divider(), 0, 1)
+        grid.addWidget(ToolbarSeparator(), 0, 1)
         grid.addLayout(section(middle), 0, 2)
-        grid.addWidget(divider(), 0, 3)
-        grid.addLayout(section(right), 0, 4)
+        grid.addWidget(ToolbarSeparator(), 0, 3)
+        right_box = section(right)
+        right_box.addWidget(self.tb_more)
+        grid.addLayout(right_box, 0, 4)
         grid.setColumnStretch(0, 1)  # equal stretch either side keeps the middle centred
         grid.setColumnStretch(4, 1)
         self._toolbar_grid = grid
+        self.tb_short = False
+        self.tb_hidden = []
         return w
+
+    # Fold order when the window narrows: first make everything compact, then move
+    # groups into the » menu, least used first. The transport buttons always stay.
+    TOOLBAR_FOLD = ["versions", "gamma", "speed", "fit", "help", "channels", "exposure",
+                    "compare", "in_out", "loop", "open"]
+
+    def _apply_toolbar(self, short, hidden):
+        self.tb_short = short
+        self.tb_hidden = hidden
+        for name, buttons in self.tb_groups.items():
+            for b in buttons:
+                b.setVisible(name not in hidden)
+        for box, entries in self.tb_sections:
+            seen = False  # a separator only between two visible groups of one stretch run
+            for e in entries:
+                if e is None:
+                    seen = False
+                    continue
+                name, sep = e
+                sep.set_compact(short)
+                sep.setVisible(seen and name not in hidden)
+                seen = seen or name not in hidden
+        for b, (full_w, short_w) in self._tb_widths().items():
+            b.setFixedWidth(short_w if short else full_w)
+        self.tb["loop"].setText("" if short else " Loop")
+        self.tb["open_a"].setText("A" if short else " A")
+        self.tb["open_b"].setText("B" if short else " B")
+        self.tb_more.setVisible(bool(hidden))
+        self._toolbar_grid.setHorizontalSpacing(2 if short else 6)
+        self._sync_toolbar()
+
+    def _tb_widths(self):
+        tb = self.tb
+        return {tb["reset_exposure"]: (76, 50), tb["reset_gamma"]: (60, 46), tb["speed_reset"]: (52, 44),
+                tb["play_pause"]: (40, 34), tb["first_frame"]: (30, 26), tb["prev_frame"]: (30, 26),
+                tb["next_frame"]: (30, 26), tb["last_frame"]: (30, 26)}
+
+    def _toolbar_needs(self):
+        """(width the bar needs with the middle exactly centred, wider side 0=left 1=right)."""
+        g = self._toolbar_grid
+        (lbox, _), (mbox, _), (rbox, _) = self.tb_sections
+        for box in (lbox, mbox, rbox):
+            box.invalidate()
+        lw, rw = lbox.minimumSize().width(), rbox.minimumSize().width()
+        m = g.contentsMargins()
+        need = 2 * max(lw, rw) + mbox.minimumSize().width() + 2 * 13 + 4 * g.horizontalSpacing() + m.left() + m.right()
+        return need, (0 if lw >= rw else 1)
+
+    def _fit_toolbar(self, width=None):
+        if not hasattr(self, "tb_groups"):
+            return
+        width = self.toolbar.width() if width is None else width
+        bar = self.toolbar
+        bar.setUpdatesEnabled(False)
+        try:
+            self._apply_toolbar(False, [])
+            if self._toolbar_needs()[0] > width:
+                self._apply_toolbar(True, [])
+            side_of = {name: i for i, (_, entries) in enumerate((self.tb_sections[0], self.tb_sections[2]))
+                       for e in entries if e for name in [e[0]]}
+            hidden = []
+            while True:
+                need, wider = self._toolbar_needs()
+                if need <= width:
+                    break
+                left = [n for n in self.TOOLBAR_FOLD if n not in hidden]
+                if not left:
+                    break
+                # fold the least-used group from the wider side, so both sides stay full
+                pick = next((n for n in left if side_of.get(n) == wider), left[0])
+                hidden.append(pick)
+                self._apply_toolbar(True, hidden)
+        finally:
+            bar.setUpdatesEnabled(True)
+
+    def _fill_more_menu(self, menu):
+        menu.clear()
+        first = True
+        for name in self.TOOLBAR_FOLD:
+            if name not in self.tb_hidden:
+                continue
+            if not first:
+                menu.addSeparator()
+            first = False
+            for b in self.tb_groups[name]:
+                tip = b.toolTip()
+                label, _, keys = tip.partition("   [")
+                act = menu.addAction(label)
+                if keys:
+                    act.setShortcut(QtGui.QKeySequence(keys.rstrip("]").split(",")[0].strip()))
+                    act.setShortcutVisibleInContextMenu(True)
+                if b.isCheckable():
+                    act.setCheckable(True)
+                    act.setChecked(b.isChecked())
+                act.setEnabled(b.isEnabled())
+                act.triggered.connect(b.click)
 
     def _show_tools(self, show):
         self.toolbar.setVisible(show)
@@ -1670,7 +1819,7 @@ class Player(QtWidgets.QMainWindow):
             tb[name].setEnabled(both)
         for i, name in enumerate(("channel_r", "channel_g", "channel_b", "channel_a"), 1):
             tb[name].setChecked(self.channel == i)
-        tb["reset_exposure"].setText(f"Exp {self.exposure:+.2f}")
+        tb["reset_exposure"].setText(f"{self.exposure:+.2f}" if getattr(self, "tb_short", False) else f"Exp {self.exposure:+.2f}")
         tb["reset_gamma"].setText(f"γ {self.gamma:.2f}")
 
     def goto_frame_number(self, num):
