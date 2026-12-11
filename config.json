@@ -7,6 +7,7 @@
   "disk_cache_limit_gb": 10,
   "min_free_disk_gb": 5,
   "background_mode": true,
+  "autoplay_movies": true,
   "keys": {
     "play_pause": [
       "Space"

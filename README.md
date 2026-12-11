@@ -41,6 +41,8 @@ To **uninstall**, double-click `uninstall.bat`. Then delete the folder, and `C:\
 - **Drag and drop** onto a window: the left half loads A, the right half loads B.
 - **Command line:** `RamPlayer.exe <A> [<B>]`. Each argument can be one frame, a pattern (`render.####.exr`, `render.%04d.exr`, `render.$F4.exr`) or a folder (the biggest sequence in it is used).
 
+**Movies** (MP4, MOV, ...) start playing straight away, like Windows' own player, and keep caching into RAM ahead of the playhead. Once cached they loop, scrub and step instantly.
+
 Every launch opens its own window. To compare two versions, open one and then:
 - press **Ctrl+Shift+O** to pick B, or
 - drop B on the right half of the window, or
@@ -80,6 +82,7 @@ The arrow button by the timeline shows or hides the tool bar. Hover over the ima
 | `disk_cache_limit_gb` | 10 | the least-recently-used sequences are deleted beyond this |
 | `min_free_disk_gb` | 5 | never fill the disk past this; it reads straight from the server instead |
 | `background_mode` | true | stay loaded in the tray after the last window closes |
+| `autoplay_movies` | true | movies start playing as soon as they open while the rest caches (playback waits for frames not decoded yet) |
 | `keys` | | hotkeys |
 
 ## Background mode

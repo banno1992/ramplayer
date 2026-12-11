@@ -57,6 +57,9 @@ DEFAULT_CONFIG = {
     # Stay loaded after the last window closes (with a tray icon), so new windows
     # open in a fraction of a second. false = one process per window, as before.
     "background_mode": True,
+    # Movies start playing as soon as they open (like Windows' player) while they
+    # keep caching ahead; playback waits for any frame not decoded yet.
+    "autoplay_movies": True,
     "keys": {
         "play_pause": ["Space"],
         "next_frame": ["Right"],
@@ -157,18 +160,23 @@ def _scandir(directory):
 
 
 def probe_movie(path: str) -> Sequence:
-    """Read a movie's header (size, fps, length) without decoding it."""
+    """Read a movie's header (size, fps, length). The ffmpeg that read it is kept in
+    movie["gen"] so the loader can carry on decoding with it instead of starting a
+    second one (each start re-reads the file's header: slow over the network). If
+    nobody loads the movie, the generator is dropped and ffmpeg is closed."""
     gen = ffmpeg().read_frames(path, pix_fmt="rgb24")
     try:
         meta = next(gen)
-    finally:
+    except BaseException:
         gen.close()
+        raise
     fps = float(meta.get("fps") or 25.0)
     count = max(1, int(round(float(meta.get("duration") or 0) * fps)))
     st = os.stat(path)
     frames = [FrameFile(i + 1, path, 0, st.st_mtime) for i in range(count)]
     directory, name = os.path.split(path)
-    movie = {"fps": fps, "size": tuple(meta["size"]), "codec": str(meta.get("codec", "")).split(" ")[0]}
+    movie = {"fps": fps, "size": tuple(meta["size"]), "codec": str(meta.get("codec", "")).split(" ")[0],
+             "gen": gen}
     return Sequence(directory, name, frames, movie)
 
 
@@ -605,9 +613,11 @@ class Loader(QtCore.QObject):
         w, h = movie["size"]
         info = f"{w}x{h} {movie['codec']} {movie['fps']:g}fps"
         reason, i = "past the end of the movie", 0
-        gen = ffmpeg().read_frames(self.frames[0].path, pix_fmt="rgb24")
-        try:
+        gen = movie.pop("gen", None)  # the ffmpeg that read the header, already running
+        if gen is None:
+            gen = ffmpeg().read_frames(self.frames[0].path, pix_fmt="rgb24")
             next(gen)
+        try:
             for raw in gen:
                 if self.stopped or i >= self.n:
                     break
@@ -620,7 +630,7 @@ class Loader(QtCore.QObject):
                     self.bytes += img.nbytes
                     self.info = info
                 i += 1
-                if i % 8 == 0:
+                if i == 1 or i % 8 == 0:  # the first frame goes on screen at once
                     self.changed.emit()
         except Exception as exc:
             reason = str(exc)
@@ -1385,14 +1395,15 @@ class Player(QtWidgets.QMainWindow):
     def master(self):
         return self.loaders[0] or self.loaders[1]
 
-    def open(self, slot, path, keep_view=False):
+    def open(self, slot, path, keep_view=False, found=None):
         """Load a sequence or movie into A (slot 0) or B (slot 1).
 
         keep_view (used when stepping versions): stay on the same frame number,
         zoom and in/out range instead of starting fresh.
+        found: a future already looking the sequence up (see prefetch).
         """
         try:
-            seq = find_sequence(path)
+            seq = found.result() if found is not None else find_sequence(path)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "RamPlayer", str(exc))
             return False
@@ -1436,6 +1447,9 @@ class Player(QtWidgets.QMainWindow):
         self._reanchor()
         self._frame_changed()
         self._update_title()
+        if seq.movie and loader is self.master() and not keep_view and self.cfg.get("autoplay_movies", True):
+            self.playing = True  # play straight away, caching as it goes
+            self._sync_toolbar()
         return True
 
     def _update_offset(self):
@@ -2267,8 +2281,18 @@ PROTOCOL = "RAMPLAYER1"
 SCRIPT_MTIME = os.path.getmtime(os.path.abspath(__file__))
 
 
+_PREFETCH = ThreadPoolExecutor(4)
+
+
+def prefetch(args):
+    """Start listing the sequences / reading the movie headers now, so it happens
+    while the window is being built rather than after."""
+    return [_PREFETCH.submit(find_sequence, a) for a in args[:2]]
+
+
 def new_window(app, args, force_copy=False, timing=None):
     """A fresh player window showing args (A, B), brought to the front."""
+    found = prefetch(args)
     player = Player(load_config(), force_copy=force_copy)
     player.timing_file = timing
     player.setAttribute(QtCore.Qt.WA_DeleteOnClose)
@@ -2277,7 +2301,7 @@ def new_window(app, args, force_copy=False, timing=None):
     player.raise_()
     player.activateWindow()
     for slot, path in enumerate(args[:2]):
-        player.open(slot, path)
+        player.open(slot, path, found=found[slot])
     return player
 
 
@@ -2505,12 +2529,13 @@ def main(argv):
         if background_only:
             return 0
 
+    found = prefetch(args)
     player = Player(load_config(), force_copy=force_copy)
     player.timing_file = timing
     app.installEventFilter(KeyFilter(player))
     player.show()
     for slot, path in enumerate(args[:2]):
-        player.open(slot, path)
+        player.open(slot, path, found=found[slot])
     if selftest:
         run_selftest(app, player, selftest)
     return app.exec()
